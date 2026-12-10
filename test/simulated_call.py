@@ -9,9 +9,9 @@ everything the bot sends back, and saves it as a WAV you can play.
 Usage:
   .venv/bin/python test/simulated_call.py <reply.wav> <caller1.wav> [caller2.wav ...]
 
-Example (María asks for a haircut, then confirms):
+Example (María asks for a haircut, then confirms — fixture audio is included):
   .venv/bin/python test/simulated_call.py data/test/bot_reply.wav \
-      data/test/caller_es.wav data/test/caller_es_confirm.wav
+      test/fixtures/caller_es.wav test/fixtures/caller_es_confirm.wav
 """
 import asyncio
 import base64

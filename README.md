@@ -33,7 +33,7 @@ In a second terminal, simulate a phone call (no Twilio needed):
 
 ```bash
 .venv/bin/python test/simulated_call.py data/test/bot_reply.wav \
-    data/test/caller_es.wav data/test/caller_es_confirm.wav
+    test/fixtures/caller_es.wav test/fixtures/caller_es_confirm.wav
 open data/test/bot_reply.wav            # hear the whole conversation
 open http://127.0.0.1:8010/dashboard    # live bookings & messages board
 cat data/appointments.json              # see the booking Sofía made
@@ -124,7 +124,9 @@ data/              ← appointments.json, messages.json (created at runtime)
 - macOS (uses `osascript` for owner notifications) — or any Docker host for
   the cloud backup body
 - Python 3.13 (`.venv` already set up)
-- The freellmapi brain running on `127.0.0.1:31415`
+- **Your own AI brain**: any OpenAI-compatible endpoint with STT, chat and
+  TTS (`FREELLMAPI_BASE_URL` + `FREELLMAPI_API_KEY` in `.env` — e.g. a local
+  server, OpenAI, Groq, or any cloud provider). No brain ships with this repo.
 - `ffmpeg` on PATH (test script + Telegram voice notes use it)
 - Intel-Mac note: `onnxruntime` is pinned to 1.23.2 (last x86_64 build);
   `requirements.txt` reflects exactly what works here.
