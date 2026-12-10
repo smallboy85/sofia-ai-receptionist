@@ -39,6 +39,17 @@ open http://127.0.0.1:8010/dashboard    # live bookings & messages board
 cat data/appointments.json              # see the booking Sofía made
 ```
 
+## See & hear her
+
+🎧 [Hear Sofía book a real appointment](docs/demo-call.mp3) — the live
+simulated-call recording from the regression test: a Spanish caller asks for
+a haircut, she checks the calendar, books it, and confirms.
+
+![Sofía's live dashboard](docs/dashboard.png)
+
+*Her dashboard: upcoming bookings, overflow voicemails, lane status, and the
+phone wiring at a glance.*
+
 ## Customizing the business
 
 Edit **`business.json`** — name, address, hours, services, prices, and the
@@ -113,6 +124,10 @@ sofia/
   telegram.py      ← the Telegram body (chat + voice notes, optional)
 test/
   simulated_call.py← fake-Twilio: tests the whole call flow for free
+  fixtures/        ← demo caller audio (María's haircut, in Spanish)
+docs/
+  dashboard.png    ← what her live dashboard looks like
+  demo-call.mp3    ← a real recorded conversation (listen!)
 Dockerfile         ← cloud backup body image (Flavor 1)
 docker-compose.yml ← one-command VPS deploy
 .env.cloud.example ← preset for the cloud body

@@ -430,9 +430,9 @@ async def dashboard():
         for a in upcoming[:30]
     ) or '<tr><td colspan="3" class="empty">No upcoming appointments yet</td></tr>'
     msg_items = "\n".join(
-        f"<li><strong>{html.escape(m.get('caller_name', '?'))}</strong> — "
+        f"<li><strong>{html.escape(str(m.get('caller', '?')))}</strong> — "
         f"{html.escape(str(m.get('message', '')))}"
-        f"<span class='when'>{html.escape(str(m.get('created_at', '')).replace('T', ' ')[:16])}</span></li>"
+        f"<span class='when'>{html.escape(str(m.get('at', m.get('created_at', ''))).replace('T', ' ')[:16])}</span></li>"
         for m in reversed(messages[-15:])
     ) or '<li class="empty">No messages yet</li>'
     page = f"""<!doctype html>
