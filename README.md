@@ -19,7 +19,8 @@ Twilio). Runs on a single Mac. **$0/month in AI costs.**
 | *"How much is a haircut?"* | Answers from `business.json` — prices, hours, address |
 | *"Can the owner call me back?"* | Saves the message + pings you instantly |
 
-Every booking fires a **macOS notification** on your machine (and an optional
+Every booking fires a **desktop notification** on the machine running her
+(macOS out of the box; optional
 webhook — Telegram, Slack, anything that accepts a JSON POST).
 
 ## Quick start (this Mac)
@@ -136,8 +137,10 @@ data/              ← appointments.json, messages.json (created at runtime)
 
 ## Requirements
 
-- macOS (uses `osascript` for owner notifications) — or any Docker host for
-  the cloud backup body
+- **Windows or macOS** — the pipeline is platform-agnostic. Desktop owner
+  notifications fire on macOS (`osascript`); on Windows they're skipped
+  silently (bookings still log, and `OWNER_WEBHOOK_URL` pings on both).
+  Or any Docker host for the cloud backup body.
 - Python 3.13 (`.venv` already set up)
 - **Your own AI brain**: any OpenAI-compatible endpoint with STT, chat and
   TTS (`FREELLMAPI_BASE_URL` + `FREELLMAPI_API_KEY` in `.env` — e.g. a local
