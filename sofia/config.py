@@ -62,3 +62,37 @@ def audio_model_name() -> str:
     ("auto:smart" -> "auto").
     """
     return model_name().split(":")[0]
+
+
+# ---------------------------------------------------------------------------
+# overflow lane (flavor 2): when the local brain is at capacity, live calls
+# can spill over to a cloud brain instead of being dropped
+# ---------------------------------------------------------------------------
+
+def local_capacity() -> int:
+    """How many simultaneous live calls the local Mac serves on its own brain.
+    Beyond this, calls use the cloud lane (if configured) or overflow to
+    voicemail (see /twiml)."""
+    try:
+        return max(1, int(os.environ.get("SOFIA_MAX_LOCAL_CALLS", "2")))
+    except ValueError:
+        return 2
+
+
+def cloud_lane_base_url() -> str:
+    """Optional cloud brain (any OpenAI-compatible audio+chat endpoint).
+    Empty = no cloud lane; overflow falls back to voicemail."""
+    return os.environ.get("FREELLMAPI_CLOUD_BASE_URL", "").strip().rstrip("/")
+
+
+def cloud_lane_api_key() -> str:
+    """Never printed or logged."""
+    return os.environ.get("FREELLMAPI_CLOUD_API_KEY", "").strip()
+
+
+def cloud_lane_model() -> str:
+    return os.environ.get("FREELLMAPI_CLOUD_MODEL", "auto").strip() or "auto"
+
+
+def cloud_lane_enabled() -> bool:
+    return bool(cloud_lane_base_url() and cloud_lane_api_key())

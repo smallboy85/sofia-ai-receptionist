@@ -1,4 +1,4 @@
-"""RM Que Voice — the phone server.
+"""Sofía — the phone server (by RM Que).
 
 One FastAPI app with two doors:
 
@@ -19,6 +19,7 @@ import io
 import json
 import os
 import wave
+from urllib.parse import unquote_plus
 from contextlib import asynccontextmanager
 from datetime import date
 
@@ -58,13 +59,31 @@ from pipecat.utils.time import time_now_iso8601
 from pipecat.workers.runner import WorkerRunner
 
 from sofia import tools
-from sofia.config import audio_model_name, freellm_api_key, freellm_base_url, model_name
+from sofia.config import (
+    audio_model_name,
+    cloud_lane_api_key,
+    cloud_lane_base_url,
+    cloud_lane_enabled,
+    cloud_lane_model,
+    freellm_api_key,
+    freellm_base_url,
+    local_capacity,
+    model_name,
+)
 from sofia.prompts import system_prompt
 
 PHONE_RATE = 8000      # Twilio's rate, end to end
 STT_RATE = 16000       # what we hand the transcription API
 TTS_RATE = 24000       # what freellmapi's speech endpoint returns
 VAD_STOP_SECS = 0.5    # silence before we decide the caller finished
+
+# ---------------------------------------------------------------------------
+# overflow-lane bookkeeping (flavor 2). Single process, single event loop,
+# so plain counters are safe: a call is counted on its lane from stream
+# start until the pipeline finishes.
+# ---------------------------------------------------------------------------
+_active_local = 0      # live calls on the local Mac brain
+_active_cloud = 0      # live calls spilled to the cloud brain
 
 
 # ---------------------------------------------------------------------------
@@ -78,8 +97,8 @@ class FreellmSTTService(SegmentedSTTService):
     the finished utterance to run_stt(), so the API sees one complete phrase.
     """
 
-    def __init__(self, *, api_key: str, base_url: str, **kwargs):
-        self._model = audio_model_name()
+    def __init__(self, *, api_key: str, base_url: str, model: str | None = None, **kwargs):
+        self._model = model or audio_model_name()
         super().__init__(
             sample_rate=STT_RATE,
             settings=STTSettings(model=self._model, language=None),
@@ -113,8 +132,8 @@ class FreellmSTTService(SegmentedSTTService):
 class FreellmTTSService(TTSService):
     """Text-to-speech via freellmapi /v1/audio/speech (always returns WAV)."""
 
-    def __init__(self, *, api_key: str, base_url: str, voice: str = "nova", **kwargs):
-        self._model = audio_model_name()
+    def __init__(self, *, api_key: str, base_url: str, voice: str = "nova", model: str | None = None, **kwargs):
+        self._model = model or audio_model_name()
         self._voice = voice
         super().__init__(
             sample_rate=TTS_RATE,
@@ -222,95 +241,120 @@ def tool_schemas() -> list:
 # ---------------------------------------------------------------------------
 
 async def run_call(websocket: WebSocket, stream_sid: str, call_sid: str) -> None:
-    key, base = freellm_api_key(), freellm_base_url()
+    global _active_local, _active_cloud
+
+    # Overflow lane: when the local brain is at capacity, spill this call to
+    # the cloud brain instead of dropping it. No cloud lane configured?
+    # Stay on the local lane (the /twiml gate already decided that).
+    use_cloud = cloud_lane_enabled() and _active_local >= local_capacity()
+    if use_cloud:
+        key, base, lane_model = cloud_lane_api_key(), cloud_lane_base_url(), cloud_lane_model()
+        lane = "cloud"
+    else:
+        key, base, lane_model = freellm_api_key(), freellm_base_url(), model_name()
+        lane = "local"
     if not key:
-        logger.error("No FREELLMAPI_API_KEY found — cannot run the call.")
+        logger.error(f"No brain key for the {lane} lane — cannot run the call.")
         return
 
-    serializer = TwilioFrameSerializer(
-        stream_sid=stream_sid,
-        call_sid=call_sid or "unknown-call",
-        account_sid=os.environ.get("TWILIO_ACCOUNT_SID") or None,
-        auth_token=os.environ.get("TWILIO_AUTH_TOKEN") or None,
-        params=TwilioFrameSerializer.InputParams(
-            audio_in_sample_rate=PHONE_RATE,
-            audio_out_sample_rate=PHONE_RATE,
-            auto_hang_up=False,  # hang-up handled when the socket closes (v1)
-        ),
-    )
-    transport = FastAPIWebsocketTransport(
-        websocket,
-        params=FastAPIWebsocketParams(
-            audio_in_enabled=True,
-            audio_out_enabled=True,
-            serializer=serializer,
-        ),
-    )
-
-    llm = OpenAILLMService(
-        api_key=key,
-        base_url=base,
-        settings=OpenAILLMService.Settings(model=model_name()),
-    )
-    stt = FreellmSTTService(api_key=key, base_url=base)
-    tts = FreellmTTSService(api_key=key, base_url=base)
-
-    context = LLMContext(
-        messages=[{"role": "system", "content": system_prompt()}],
-        tools=tool_schemas(),
-    )
-
-    pipeline = Pipeline(
-        [
-            transport.input(),  # Twilio mulaw → 8 kHz PCM
-            stt,                # utterances → text (audio passes through)
-            LLMUserAggregator(
-                context,
-                params=LLMUserAggregatorParams(
-                    vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=VAD_STOP_SECS)),
-                ),
+    if lane == "cloud":
+        _active_cloud += 1
+    else:
+        _active_local += 1
+    logger.info(
+        f"Call on the {lane} lane ({_active_local} local / {_active_cloud} cloud active) — "
+        f"Sofía greets the caller")
+    try:
+        serializer = TwilioFrameSerializer(
+            stream_sid=stream_sid,
+            call_sid=call_sid or "unknown-call",
+            account_sid=os.environ.get("TWILIO_ACCOUNT_SID") or None,
+            auth_token=os.environ.get("TWILIO_AUTH_TOKEN") or None,
+            params=TwilioFrameSerializer.InputParams(
+                audio_in_sample_rate=PHONE_RATE,
+                audio_out_sample_rate=PHONE_RATE,
+                auto_hang_up=False,  # hang-up handled when the socket closes (v1)
             ),
-            llm,                # brain — streams words + calls tools
-            tts,                # words → 24 kHz WAV PCM
-            transport.output(), # resample to 8 kHz → mulaw → Twilio
-            LLMAssistantAggregator(context),
-        ]
-    )
+        )
+        transport = FastAPIWebsocketTransport(
+            websocket,
+            params=FastAPIWebsocketParams(
+                audio_in_enabled=True,
+                audio_out_enabled=True,
+                serializer=serializer,
+            ),
+        )
 
-    worker = PipelineWorker(
-        pipeline,
-        params=PipelineParams(
-            audio_in_sample_rate=PHONE_RATE,
-            audio_out_sample_rate=PHONE_RATE,
-        ),
-        idle_timeout_secs=300,
-    )
+        llm = OpenAILLMService(
+            api_key=key,
+            base_url=base,
+            settings=OpenAILLMService.Settings(model=lane_model),
+        )
+        stt = FreellmSTTService(api_key=key, base_url=base, model=lane_model)
+        tts = FreellmTTSService(api_key=key, base_url=base, model=lane_model)
 
-    @transport.event_handler("on_client_connected")
-    async def _on_connected(transport, client):
-        logger.info(f"Call connected (stream {stream_sid}) — Sofía greets the caller")
-        await worker.queue_frames([LLMRunFrame()])  # bot speaks first
+        context = LLMContext(
+            messages=[{"role": "system", "content": system_prompt()}],
+            tools=tool_schemas(),
+        )
 
-    @transport.event_handler("on_client_disconnected")
-    async def _on_disconnected(transport, client):
-        logger.info("Call ended")
-        try:
-            await runner.cancel("caller hung up")
-        except Exception as e:
-            logger.debug(f"Runner already finished: {e}")
+        pipeline = Pipeline(
+            [
+                transport.input(),  # Twilio mulaw → 8 kHz PCM
+                stt,                # utterances → text (audio passes through)
+                LLMUserAggregator(
+                    context,
+                    params=LLMUserAggregatorParams(
+                        vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=VAD_STOP_SECS)),
+                    ),
+                ),
+                llm,                # brain — streams words + calls tools
+                tts,                # words → 24 kHz WAV PCM
+                transport.output(), # resample to 8 kHz → mulaw → Twilio
+                LLMAssistantAggregator(context),
+            ]
+        )
 
-    # A WorkerRunner attaches the worker — tool handlers need its runner
-    # reference — and runs the pipeline until the call ends.
-    runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
-    await runner.add_workers(worker)
-    await runner.run()
+        worker = PipelineWorker(
+            pipeline,
+            params=PipelineParams(
+                audio_in_sample_rate=PHONE_RATE,
+                audio_out_sample_rate=PHONE_RATE,
+            ),
+            idle_timeout_secs=300,
+        )
+
+        @transport.event_handler("on_client_connected")
+        async def _on_connected(transport, client):
+            logger.info(f"Call connected (stream {stream_sid}) — Sofía greets the caller")
+            await worker.queue_frames([LLMRunFrame()])  # bot speaks first
+
+        @transport.event_handler("on_client_disconnected")
+        async def _on_disconnected(transport, client):
+            logger.info("Call ended")
+            try:
+                await runner.cancel("caller hung up")
+            except Exception as e:
+                logger.debug(f"Runner already finished: {e}")
+
+        # A WorkerRunner attaches the worker — tool handlers need its runner
+        # reference — and runs the pipeline until the call ends.
+        runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
+        await runner.add_workers(worker)
+        await runner.run()
+    finally:
+        if lane == "cloud":
+            _active_cloud -= 1
+        else:
+            _active_local -= 1
+        logger.info(f"Call released ({_active_local} local / {_active_cloud} cloud active)")
 
 
 # ---------------------------------------------------------------------------
 # the HTTP app
 # ---------------------------------------------------------------------------
 
-app = FastAPI(title="RM Que Voice", docs_url=None, redoc_url=None)
+app = FastAPI(title="Sofía — AI receptionist (by RM Que)", docs_url=None, redoc_url=None)
 
 
 @app.get("/")
@@ -386,12 +430,13 @@ async def dashboard():
 <body>
   <main>
     <header>
-      <h1>📞 RM Que Voice</h1>
-      <p class="sub">{html.escape(str(b.get('name', '')))} · Sofía is on duty</p>
+      <h1>📞 Sofía</h1>
+      <p class="sub">by RM Que · {html.escape(str(b.get('name', '')))} · Sofía is on duty</p>
     </header>
     <section class="status">
       <div><span class="dot ok"></span> Server running on port 8010</div>
       <div>Brain: <code>{html.escape(freellm_base_url())}</code></div>
+      <div>Call lanes: {_active_local}/{local_capacity()} local · {'cloud lane armed' if cloud_lane_enabled() else 'overflow → voicemail'}</div>
       <div>Twilio webhook: <code>/twiml</code> · Live audio: <code>/media</code></div>
     </section>
     <section>
@@ -413,19 +458,82 @@ async def dashboard():
     return HTMLResponse(page)
 
 
+_SAY_VOICES = {  # business language -> Twilio <Say> voice + locale
+    "spanish": ("Polly.Lupe", "es-US"),
+    "portuguese": ("Polly.Vitoria", "pt-BR"),
+    "english": ("Polly.Joanna", "en-US"),
+}
+
+
+def _say_voice() -> tuple[str, str]:
+    lang = str(tools.load_business().get("greeting_language", "English")).strip().lower()
+    return _SAY_VOICES.get(lang, _SAY_VOICES["english"])
+
+
 @app.api_route("/twiml", methods=["GET", "POST"])
 async def twiml(request: Request):
-    """Tell Twilio to open the audio stream back to this server."""
+    """Tell Twilio what to do with a call.
+
+    Two doors: at capacity with a cloud lane configured, the call still
+    streams to /media (run_call picks the cloud brain). At capacity with
+    no cloud lane, the caller gets a polite overflow greeting and can
+    leave a voicemail — the call becomes a message, never a drop.
+    """
     proto = request.headers.get("x-forwarded-proto", request.url.scheme)
     host = request.headers.get("host", request.url.netloc)
     ws_scheme = "wss" if proto == "https" else "ws"
     media_url = f"{ws_scheme}://{host}/media"
+
+    if _active_local >= local_capacity() and not cloud_lane_enabled():
+        business_name = tools.load_business().get("name", "our office")
+        voice, locale = _say_voice()
+        logger.info(
+            f"At capacity ({_active_local}/{local_capacity()}), no cloud lane — "
+            f"overflowing call to voicemail")
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<Response>"
+            f'<Say voice="{voice}" language="{locale}">Hi, you have reached '
+            f"{business_name}. We are helping other callers right now, but we "
+            "do not want to miss you. Please leave your name, number, and a "
+            "short message after the tone.</Say>"
+            '<Record timeout="10" maxLength="120" action="/recording-done" method="POST"/>'
+            f'<Say voice="{voice}" language="{locale}">Thank you. We will call you '
+            "right back. Goodbye.</Say>"
+            "</Response>"
+        )
+        return PlainTextResponse(xml, media_type="text/xml")
+
     logger.info(f"TwiML requested — streaming to {media_url}")
     xml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<Response><Connect><Stream url="%s"/></Connect></Response>' % media_url
     )
     return PlainTextResponse(xml, media_type="text/xml")
+
+
+@app.post("/recording-done")
+async def recording_done(request: Request):
+    """Twilio posts here after an overflow voicemail is recorded.
+
+    Twilio sends application/x-www-form-urlencoded — parsed with the stdlib
+    so no extra dependency is needed.
+    """
+    body = (await request.body()).decode("utf-8", errors="replace")
+    fields = {}
+    for pair in body.split("&"):
+        key, _, value = pair.partition("=")
+        fields[unquote_plus(key)] = unquote_plus(value)
+    recording_url = fields.get("RecordingUrl", "").strip()
+    from_number = fields.get("From", "").strip()
+    try:
+        duration = int(float(fields.get("RecordingDuration", 0) or 0))
+    except (TypeError, ValueError):
+        duration = 0
+    if not recording_url:
+        return PlainTextResponse("<Response/>", media_type="text/xml")
+    await tools.save_voicemail(from_number, recording_url, duration)
+    return PlainTextResponse("<Response/>", media_type="text/xml")
 
 
 @app.websocket("/media")

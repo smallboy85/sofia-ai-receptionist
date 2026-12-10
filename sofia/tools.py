@@ -93,10 +93,29 @@ async def book_appointment(customer_name: str, service: str, date: str, time: st
     _save_appointments(appointments)
 
     _notify_owner(
-        "RM Que Voice — new booking",
+        "Sofía — new booking",
         f"{record['customer_name']}: {record['service']} on {record['date']} at {record['time']}")
 
     return {"ok": True, "confirmation": "booked", "appointment": record}
+
+
+async def save_voicemail(from_number: str, recording_url: str, duration_secs: int = 0) -> dict:
+    """Store an overflow voicemail (capacity gate) in the messages feed.
+
+    Called by the /recording-done webhook when a caller left a message
+    because Sofía was at capacity with no cloud lane configured.
+    """
+    messages_file = DATA_DIR / "messages.json"
+    messages = json.loads(messages_file.read_text()) if messages_file.exists() else []
+    entry = {
+        "caller": (from_number or "unknown number").strip(),
+        "message": f"[voicemail · {duration_secs}s] {recording_url}",
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    messages.append(entry)
+    messages_file.write_text(json.dumps(messages, indent=2, ensure_ascii=False))
+    _notify_owner("Sofía — overflow voicemail", f"{entry['caller']} left a message ({duration_secs}s)")
+    return {"ok": True, "message": "voicemail saved; owner notified"}
 
 
 async def leave_message_for_owner(caller_name: str, message: str) -> dict:
@@ -110,5 +129,5 @@ async def leave_message_for_owner(caller_name: str, message: str) -> dict:
     }
     messages.append(entry)
     messages_file.write_text(json.dumps(messages, indent=2, ensure_ascii=False))
-    _notify_owner("RM Que Voice — message taken", f"{entry['caller']}: {entry['message']}")
+    _notify_owner("Sofía — message taken", f"{entry['caller']}: {entry['message']}")
     return {"ok": True, "message": "saved; tell the caller the owner will call back"}
