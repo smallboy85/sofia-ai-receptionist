@@ -142,4 +142,5 @@ data/              ← appointments.json, messages.json (created at runtime)
 
 ---
 
-MIT license. Built with 🧡 as part of the RM Que Bot suite.
+MIT licensed — free to use, run, and build businesses on. If Sofía earns her
+keep for you, [RM Que](https://github.com/smallboy85) would love to hear about it. 🧡
