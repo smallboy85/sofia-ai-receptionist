@@ -479,12 +479,54 @@ _SAY_VOICES = {  # business language -> Twilio <Say> voice + locale
     "spanish": ("Polly.Lupe", "es-US"),
     "portuguese": ("Polly.Vitoria", "pt-BR"),
     "english": ("Polly.Joanna", "en-US"),
+    # Filipino/Tagalog/Cebuano/Visayan — Google voices (Polly has no Filipino).
+    "filipino": ("Google.fil-PH-Wavenet-A", "fil-PH"),
+    "tagalog": ("Google.fil-PH-Wavenet-A", "fil-PH"),
+    "cebuano": ("Google.fil-PH-Wavenet-A", "fil-PH"),
+    "visayan": ("Google.fil-PH-Wavenet-A", "fil-PH"),
+}
+
+# Overflow-to-voicemail wording per language family (English is the default).
+_SAY_OVERFLOW = {
+    "fil": (
+        "Hi! Ito po ang {business}. Kausap po muna namin ang ibang tumatawag, "
+        "pero ayaw po naming makaligtaan kayo. Pakiwan po ang inyong pangalan, "
+        "numero, at maikling mensahe pagkatapos ng tunog.",
+        "Maraming salamat po! Tatawagan po namin kayo sa lalong madaling "
+        "panahon. Paalam po.",
+    ),
+    "ceb": (
+        "Maayong adlaw! Kini ang {business}. Busy pa kami sa ubang tawag "
+        "karong panahona, apan dili kami gusto makalimot kanimo. Palihug "
+        "iwan ang imong ngalan, numero, ug mubo nga mensahe human sa beep.",
+        "Daghang salamat! Balikan ka namo sa labing madali. Babay!",
+    ),
 }
 
 
 def _say_voice() -> tuple[str, str]:
     lang = str(tools.load_business().get("greeting_language", "English")).strip().lower()
     return _SAY_VOICES.get(lang, _SAY_VOICES["english"])
+
+
+def _say_overflow_texts(business_name: str) -> tuple[str, str]:
+    lang = str(tools.load_business().get("greeting_language", "English")).strip().lower()
+    if lang in ("filipino", "tagalog"):
+        family = "fil"
+    elif lang in ("cebuano", "visayan"):
+        family = "ceb"
+    else:
+        family = "en"
+    greeting, farewell = _SAY_OVERFLOW.get(
+        family,
+        (
+            "Hi, you have reached {business}. We are helping other callers "
+            "right now, but we do not want to miss you. Please leave your "
+            "name, number, and a short message after the tone.",
+            "Thank you. We will call you right back. Goodbye.",
+        ),
+    )
+    return greeting.format(business=business_name), farewell
 
 
 @app.api_route("/twiml", methods=["GET", "POST"])
@@ -504,19 +546,16 @@ async def twiml(request: Request):
     if _active_local >= local_capacity() and not cloud_lane_enabled():
         business_name = tools.load_business().get("name", "our office")
         voice, locale = _say_voice()
+        greeting_text, farewell_text = _say_overflow_texts(business_name)
         logger.info(
             f"At capacity ({_active_local}/{local_capacity()}), no cloud lane — "
             f"overflowing call to voicemail")
         xml = (
             '<?xml version="1.0" encoding="UTF-8"?>'
             "<Response>"
-            f'<Say voice="{voice}" language="{locale}">Hi, you have reached '
-            f"{business_name}. We are helping other callers right now, but we "
-            "do not want to miss you. Please leave your name, number, and a "
-            "short message after the tone.</Say>"
+            f'<Say voice="{voice}" language="{locale}">{greeting_text}</Say>'
             '<Record timeout="10" maxLength="120" action="/recording-done" method="POST"/>'
-            f'<Say voice="{voice}" language="{locale}">Thank you. We will call you '
-            "right back. Goodbye.</Say>"
+            f'<Say voice="{voice}" language="{locale}">{farewell_text}</Say>'
             "</Response>"
         )
         return PlainTextResponse(xml, media_type="text/xml")

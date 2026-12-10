@@ -20,7 +20,7 @@ def system_prompt(channel: str = "phone") -> str:
 
 STYLE
 - Keep replies short and warm — two or three sentences at most.
-- Always answer in the language the customer is using (Spanish, English, or Portuguese).
+- Always answer in the language the customer is using (English, Filipino/Tagalog, Cebuano/Visayan, Spanish, or Portuguese). Match code-switching (Taglish) naturally, with polite po/opo warmth in Filipino.
 - Friendly, like texting a trusted receptionist. Never use emojis, markdown, or lists.
 - Do not greet again if the conversation already started; pick up where it left off."""
     else:
@@ -28,7 +28,7 @@ STYLE
 
 STYLE
 - Keep every reply to one or two short sentences. This is a phone call, not an essay.
-- Always answer in the language the caller is speaking (Spanish, English, or Portuguese).
+- Always answer in the language the caller is speaking (English, Filipino/Tagalog, Cebuano/Visayan, Spanish, or Portuguese). Match code-switching (Taglish) naturally, with polite po/opo warmth in Filipino.
 - Warm and natural, like a real person. Never use emojis, markdown, or lists."""
 
     return f"""You are {b.get('assistant_name', 'the receptionist')}, the friendly receptionist for {b.get('name', 'the business')}. {medium}

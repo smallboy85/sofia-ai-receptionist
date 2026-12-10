@@ -2,9 +2,10 @@
 
 *by RM Que*
 
-**Sofía** answers your business phone in seconds — in Spanish, English, or
-Portuguese — books appointments, takes messages, and alerts you instantly.
-Built for small businesses that lose money to missed calls.
+**Sofía** answers your business phone in seconds — in Filipino/Tagalog,
+Cebuano/Visayan, English, Spanish, or Portuguese — books appointments, takes
+messages, and alerts you instantly. Built for small businesses that lose
+money to missed calls.
 
 Powered by your own AI brain ([freellmapi](https://github.com/) / Pipecat /
 Twilio). Runs on a single Mac. **$0/month in AI costs.**
