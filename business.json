@@ -1,10 +1,11 @@
 {
-  "name": "Bella Vista Salon",
+  "name": "Ganda Glow Salon",
   "assistant_name": "Sofía",
-  "greeting_language": "Spanish",
-  "address": "124 Bella Vista Ave",
-  "phone": "(555) 012-3456",
-  "notes": "Walk-ins welcome on weekdays before 11am. Free parking behind the building.",
+  "greeting_language": "Filipino/Tagalog",
+  "currency": "PHP",
+  "address": "123 Mabini St., Malate, Manila",
+  "phone": "+63 917 123 4567",
+  "notes": "Walk-ins welcome on weekdays before 11am. We are beside the barangay hall. We accept GCash and cash. Po/opo politeness is always appreciated.",
   "hours": {
     "monday": "9:00 - 18:00",
     "tuesday": "9:00 - 18:00",
@@ -15,9 +16,9 @@
     "sunday": "closed"
   },
   "services": [
-    { "name": "haircut", "price": 25, "duration_min": 45 },
-    { "name": "haircut and beard", "price": 35, "duration_min": 60 },
-    { "name": "coloring", "price": 70, "duration_min": 120 },
-    { "name": "manicure", "price": 20, "duration_min": 40 }
+    { "name": "haircut", "price": 250, "duration_min": 45 },
+    { "name": "haircut and beard", "price": 350, "duration_min": 60 },
+    { "name": "coloring", "price": 900, "duration_min": 120 },
+    { "name": "manicure", "price": 300, "duration_min": 40 }
   ]
 }

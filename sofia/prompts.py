@@ -3,12 +3,23 @@ from datetime import date
 
 from sofia.tools import load_business
 
+# Philippine market first: pesos are the default when business.json says PHP.
+CURRENCY_SYMBOLS = {"PHP": "₱", "USD": "$", "EUR": "€", "GBP": "£"}
+
+
+def currency_symbol(b: dict) -> str:
+    explicit = (b.get("currency_symbol") or "").strip()
+    if explicit:
+        return explicit
+    return CURRENCY_SYMBOLS.get(b.get("currency", "USD"), "$")
+
 
 def system_prompt(channel: str = "phone") -> str:
     b = load_business()
     today = date.today().strftime("%A, %B %d, %Y")
+    symbol = currency_symbol(b)
     services = "\n".join(
-        f"- {s['name']}: ${s['price']} ({s['duration_min']} min)"
+        f"- {s['name']}: {symbol}{s['price']} ({s['duration_min']} min)"
         for s in b.get("services", []))
     hours = "\n".join(
         f"- {day.title()}: {hrs}"
