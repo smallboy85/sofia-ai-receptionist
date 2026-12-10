@@ -1,0 +1,114 @@
+"""Business tools the voice agent can call during a live phone call.
+
+Appointments are stored as JSON in data/appointments.json. Every new
+booking fires a desktop notification on this Mac (and an optional webhook
+POST if OWNER_WEBHOOK_URL is set), so the owner hears about bookings even
+while the phone conversation is still going.
+"""
+import json
+import subprocess
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+from sofia.config import DATA_DIR
+
+BUSINESS_FILE = Path(__file__).resolve().parent.parent / "business.json"
+APPOINTMENTS_FILE = DATA_DIR / "appointments.json"
+
+
+def load_business() -> dict:
+    if BUSINESS_FILE.exists():
+        return json.loads(BUSINESS_FILE.read_text())
+    return {}
+
+
+def _load_appointments() -> list:
+    if APPOINTMENTS_FILE.exists():
+        return json.loads(APPOINTMENTS_FILE.read_text())
+    return []
+
+
+def _save_appointments(items: list) -> None:
+    APPOINTMENTS_FILE.write_text(json.dumps(items, indent=2, ensure_ascii=False))
+
+
+def _notify_owner(title: str, message: str) -> None:
+    """Desktop notification (best-effort) + optional webhook POST."""
+    try:
+        subprocess.run(
+            ["osascript", "-e",
+             f'display notification "{message}" with title "{title}"'],
+            capture_output=True, timeout=5)
+    except Exception:
+        pass
+    import os
+    webhook = os.environ.get("OWNER_WEBHOOK_URL", "").strip()
+    if webhook:
+        try:
+            body = json.dumps({"title": title, "message": message}).encode()
+            req = urllib.request.Request(
+                webhook, data=body,
+                headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=5)
+        except Exception:
+            pass
+
+
+async def check_availability(date: str) -> dict:
+    """Return the times already booked for a date (YYYY-MM-DD)."""
+    date = date.strip()
+    booked = [
+        {"time": a["time"], "service": a["service"], "customer": a["customer_name"]}
+        for a in _load_appointments() if a.get("date") == date
+    ]
+    booked.sort(key=lambda x: x["time"])
+    return {"date": date, "booked_times": booked,
+            "free_hint": "any time inside opening hours that is not listed"}
+
+
+async def book_appointment(customer_name: str, service: str, date: str, time: str) -> dict:
+    """Book an appointment and alert the owner immediately."""
+    business = load_business()
+    valid_services = {s["name"].lower() for s in business.get("services", [])}
+    if service.strip().lower() not in valid_services:
+        return {"ok": False,
+                "message": "that service is not on the list; offer the closest one or take a message"}
+
+    appointments = _load_appointments()
+    for a in appointments:
+        if a["date"] == date.strip() and a["time"] == time.strip():
+            return {"ok": False,
+                    "message": "that slot is already taken; offer another time"}
+
+    record = {
+        "id": f"apt_{int(datetime.now(timezone.utc).timestamp())}",
+        "customer_name": customer_name.strip(),
+        "service": service.strip(),
+        "date": date.strip(),
+        "time": time.strip(),
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    appointments.append(record)
+    _save_appointments(appointments)
+
+    _notify_owner(
+        "RM Que Voice — new booking",
+        f"{record['customer_name']}: {record['service']} on {record['date']} at {record['time']}")
+
+    return {"ok": True, "confirmation": "booked", "appointment": record}
+
+
+async def leave_message_for_owner(caller_name: str, message: str) -> dict:
+    """Save a message the caller wants to leave for the owner."""
+    messages_file = DATA_DIR / "messages.json"
+    messages = json.loads(messages_file.read_text()) if messages_file.exists() else []
+    entry = {
+        "caller": caller_name.strip(),
+        "message": message.strip(),
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    messages.append(entry)
+    messages_file.write_text(json.dumps(messages, indent=2, ensure_ascii=False))
+    _notify_owner("RM Que Voice — message taken", f"{entry['caller']}: {entry['message']}")
+    return {"ok": True, "message": "saved; tell the caller the owner will call back"}

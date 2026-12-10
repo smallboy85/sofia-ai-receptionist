@@ -1,0 +1,468 @@
+"""RM Que Voice — the phone server.
+
+One FastAPI app with two doors:
+
+  /twiml  — the webhook Twilio asks for instructions when a call arrives.
+            It answers with a <Connect><Stream> pointing at /media.
+  /media  — the live audio WebSocket. Every connected call runs its own
+            pipecat pipeline: caller audio → VAD → freellmapi STT →
+            freellmapi LLM (with booking tools) → freellmapi TTS → back
+            to the caller as 8 kHz mulaw.
+
+Everything talks to the brain at FREELLMAPI_BASE_URL (default
+http://127.0.0.1:31415/v1) — the same brain RM Que Bot already uses. $0/mo.
+
+Run:  .venv/bin/python -m sofia.server
+"""
+import html
+import io
+import json
+import os
+import wave
+from contextlib import asynccontextmanager
+from datetime import date
+
+import uvicorn
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from loguru import logger
+from openai import AsyncOpenAI
+
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.audio.vad.vad_analyzer import VADParams
+from pipecat.frames.frames import (
+    ErrorFrame,
+    LLMRunFrame,
+    TTSAudioRawFrame,
+    TranscriptionFrame,
+)
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMAssistantAggregator,
+    LLMUserAggregator,
+    LLMUserAggregatorParams,
+)
+from pipecat.serializers.twilio import TwilioFrameSerializer
+from pipecat.services.openai.llm import OpenAILLMService
+from pipecat.services.settings import STTSettings, TTSSettings
+from pipecat.services.stt_service import SegmentedSTTService
+from pipecat.services.tts_service import TTSService
+from pipecat.transports.websocket.fastapi import (
+    FastAPIWebsocketParams,
+    FastAPIWebsocketTransport,
+)
+from pipecat.utils.time import time_now_iso8601
+from pipecat.workers.runner import WorkerRunner
+
+from sofia import tools
+from sofia.config import audio_model_name, freellm_api_key, freellm_base_url, model_name
+from sofia.prompts import system_prompt
+
+PHONE_RATE = 8000      # Twilio's rate, end to end
+STT_RATE = 16000       # what we hand the transcription API
+TTS_RATE = 24000       # what freellmapi's speech endpoint returns
+VAD_STOP_SECS = 0.5    # silence before we decide the caller finished
+
+
+# ---------------------------------------------------------------------------
+# freellmapi services (the brain) as pipecat processors
+# ---------------------------------------------------------------------------
+
+class FreellmSTTService(SegmentedSTTService):
+    """Speech-to-text via freellmapi /v1/audio/transcriptions.
+
+    SegmentedSTTService buffers caller audio between VAD start/stop and hands
+    the finished utterance to run_stt(), so the API sees one complete phrase.
+    """
+
+    def __init__(self, *, api_key: str, base_url: str, **kwargs):
+        self._model = audio_model_name()
+        super().__init__(
+            sample_rate=STT_RATE,
+            settings=STTSettings(model=self._model, language=None),
+            **kwargs,
+        )
+        self._client = AsyncOpenAI(api_key=api_key or "missing-key", base_url=base_url)
+
+    async def run_stt(self, audio: bytes):
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:  # freellmapi accepts any WAV; wrap raw PCM
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(STT_RATE)
+            w.writeframes(audio)
+        try:
+            resp = await self._client.audio.transcriptions.create(
+                model=self._model,
+                file=("audio.wav", buf.getvalue(), "audio/wav"),
+            )
+            text = (getattr(resp, "text", "") or "").strip()
+            if text:
+                logger.info(f"Caller said: {text}")
+                yield TranscriptionFrame(text, "", time_now_iso8601())
+            else:
+                logger.debug("STT returned empty text")
+        except Exception as e:
+            logger.error(f"STT failed: {e}")
+            yield ErrorFrame(error=f"STT failed: {e}")
+
+
+class FreellmTTSService(TTSService):
+    """Text-to-speech via freellmapi /v1/audio/speech (always returns WAV)."""
+
+    def __init__(self, *, api_key: str, base_url: str, voice: str = "nova", **kwargs):
+        self._model = audio_model_name()
+        self._voice = voice
+        super().__init__(
+            sample_rate=TTS_RATE,
+            settings=TTSSettings(model=self._model, voice=voice, language=None),
+            **kwargs,
+        )
+        self._client = AsyncOpenAI(api_key=api_key or "missing-key", base_url=base_url)
+
+    async def run_tts(self, text: str, context_id: str):
+        text = text.strip()
+        if not text:
+            return
+        try:
+            resp = await self._client.audio.speech.create(
+                model=self._model, voice=self._voice, input=text,
+                response_format="wav",
+            )
+            data = resp.content
+            with wave.open(io.BytesIO(data), "rb") as w:
+                pcm = w.readframes(w.getnframes())
+            if pcm:
+                # Tagged with the true rate; pipecat resamples to the phone rate.
+                yield TTSAudioRawFrame(pcm, TTS_RATE, 1, context_id=context_id)
+        except Exception as e:
+            logger.error(f"TTS failed: {e}")
+            yield ErrorFrame(error=f"TTS failed: {e}")
+
+
+# ---------------------------------------------------------------------------
+# booking tools, wired as pipecat function schemas
+# ---------------------------------------------------------------------------
+
+def _arguments(params) -> dict:
+    a = params.arguments
+    return json.loads(a) if isinstance(a, str) else (a or {})
+
+
+async def _check_availability_handler(params) -> None:
+    a = _arguments(params)
+    result = await tools.check_availability(date=a.get("date", ""))
+    await params.result_callback(result)
+
+
+async def _book_appointment_handler(params) -> None:
+    a = _arguments(params)
+    result = await tools.book_appointment(
+        customer_name=a.get("customer_name", ""),
+        service=a.get("service", ""),
+        date=a.get("date", ""),
+        time=a.get("time", ""),
+    )
+    await params.result_callback(result)
+
+
+async def _leave_message_handler(params) -> None:
+    a = _arguments(params)
+    result = await tools.leave_message_for_owner(
+        caller_name=a.get("caller_name", ""),
+        message=a.get("message", ""),
+    )
+    await params.result_callback(result)
+
+
+def tool_schemas() -> list:
+    return [
+        FunctionSchema(
+            name="check_availability",
+            description="Look up which times are already booked on a date, before offering a slot.",
+            properties={
+                "date": {"type": "string",
+                         "description": "The date to check, formatted YYYY-MM-DD."},
+            },
+            required=["date"],
+            handler=_check_availability_handler,
+        ),
+        FunctionSchema(
+            name="book_appointment",
+            description="Book an appointment after the caller confirms day and time.",
+            properties={
+                "customer_name": {"type": "string", "description": "The caller's name."},
+                "service": {"type": "string",
+                            "description": "Service name exactly as listed in the knowledge section."},
+                "date": {"type": "string", "description": "Date, formatted YYYY-MM-DD."},
+                "time": {"type": "string",
+                         "description": "Start time in 24-hour format, e.g. 15:00."},
+            },
+            required=["customer_name", "service", "date", "time"],
+            handler=_book_appointment_handler,
+        ),
+        FunctionSchema(
+            name="leave_message_for_owner",
+            description="Take a message for the owner (questions you cannot answer, callbacks).",
+            properties={
+                "caller_name": {"type": "string", "description": "Who is leaving the message."},
+                "message": {"type": "string", "description": "What they want the owner to know."},
+            },
+            required=["caller_name", "message"],
+            handler=_leave_message_handler,
+        ),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# one pipeline per phone call
+# ---------------------------------------------------------------------------
+
+async def run_call(websocket: WebSocket, stream_sid: str, call_sid: str) -> None:
+    key, base = freellm_api_key(), freellm_base_url()
+    if not key:
+        logger.error("No FREELLMAPI_API_KEY found — cannot run the call.")
+        return
+
+    serializer = TwilioFrameSerializer(
+        stream_sid=stream_sid,
+        call_sid=call_sid or "unknown-call",
+        account_sid=os.environ.get("TWILIO_ACCOUNT_SID") or None,
+        auth_token=os.environ.get("TWILIO_AUTH_TOKEN") or None,
+        params=TwilioFrameSerializer.InputParams(
+            audio_in_sample_rate=PHONE_RATE,
+            audio_out_sample_rate=PHONE_RATE,
+            auto_hang_up=False,  # hang-up handled when the socket closes (v1)
+        ),
+    )
+    transport = FastAPIWebsocketTransport(
+        websocket,
+        params=FastAPIWebsocketParams(
+            audio_in_enabled=True,
+            audio_out_enabled=True,
+            serializer=serializer,
+        ),
+    )
+
+    llm = OpenAILLMService(
+        api_key=key,
+        base_url=base,
+        settings=OpenAILLMService.Settings(model=model_name()),
+    )
+    stt = FreellmSTTService(api_key=key, base_url=base)
+    tts = FreellmTTSService(api_key=key, base_url=base)
+
+    context = LLMContext(
+        messages=[{"role": "system", "content": system_prompt()}],
+        tools=tool_schemas(),
+    )
+
+    pipeline = Pipeline(
+        [
+            transport.input(),  # Twilio mulaw → 8 kHz PCM
+            stt,                # utterances → text (audio passes through)
+            LLMUserAggregator(
+                context,
+                params=LLMUserAggregatorParams(
+                    vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=VAD_STOP_SECS)),
+                ),
+            ),
+            llm,                # brain — streams words + calls tools
+            tts,                # words → 24 kHz WAV PCM
+            transport.output(), # resample to 8 kHz → mulaw → Twilio
+            LLMAssistantAggregator(context),
+        ]
+    )
+
+    worker = PipelineWorker(
+        pipeline,
+        params=PipelineParams(
+            audio_in_sample_rate=PHONE_RATE,
+            audio_out_sample_rate=PHONE_RATE,
+        ),
+        idle_timeout_secs=300,
+    )
+
+    @transport.event_handler("on_client_connected")
+    async def _on_connected(transport, client):
+        logger.info(f"Call connected (stream {stream_sid}) — Sofía greets the caller")
+        await worker.queue_frames([LLMRunFrame()])  # bot speaks first
+
+    @transport.event_handler("on_client_disconnected")
+    async def _on_disconnected(transport, client):
+        logger.info("Call ended")
+        try:
+            await runner.cancel("caller hung up")
+        except Exception as e:
+            logger.debug(f"Runner already finished: {e}")
+
+    # A WorkerRunner attaches the worker — tool handlers need its runner
+    # reference — and runs the pipeline until the call ends.
+    runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
+    await runner.add_workers(worker)
+    await runner.run()
+
+
+# ---------------------------------------------------------------------------
+# the HTTP app
+# ---------------------------------------------------------------------------
+
+app = FastAPI(title="RM Que Voice", docs_url=None, redoc_url=None)
+
+
+@app.get("/")
+async def health():
+    return JSONResponse({"status": "ok", "service": "sofia"})
+
+
+_DASHBOARD_CSS = """
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #061712; color: #edf8ef;
+       font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif; }
+main { max-width: 860px; margin: 0 auto; padding: 40px 22px 60px; }
+h1 { font-size: 1.5rem; margin: 0; }
+.sub { color: #a9c4b0; margin: 6px 0 0; font-size: .95rem; }
+.status { display: flex; flex-wrap: wrap; gap: 10px 22px; margin: 22px 0;
+          padding: 14px 16px; border: 1px solid rgba(114, 217, 138, .25);
+          border-radius: 12px; background: rgba(4, 20, 19, .6);
+          font-size: .85rem; color: #c3d7c8; }
+.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; }
+.dot.ok { background: #a3edb1; box-shadow: 0 0 10px rgba(163, 237, 177, .8); }
+h2 { font-size: 1rem; color: #f0fff3; margin: 28px 0 10px; }
+table { width: 100%; border-collapse: collapse; font-size: .88rem; }
+th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid rgba(114, 217, 138, .16); }
+th { color: #789584; font-size: .72rem; text-transform: uppercase; letter-spacing: .1em; }
+.empty { color: #6f8a79; font-style: italic; }
+ul { list-style: none; padding: 0; margin: 0; font-size: .9rem; }
+li { padding: 9px 0; border-bottom: 1px solid rgba(114, 217, 138, .16); }
+.when { display: block; color: #6f8a79; font-size: .74rem; margin-top: 3px; }
+code { color: #a3edb1; background: rgba(163, 237, 177, .08); padding: 1px 6px; border-radius: 6px; }
+footer { margin-top: 34px; color: #6f8a79; font-size: .78rem; }
+"""
+
+
+def _load_json(path, default):
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return default
+
+
+@app.get("/dashboard")
+async def dashboard():
+    """Mini status page — bookings, messages, and phone wiring at a glance."""
+    b = tools.load_business()
+    appointments = _load_json(tools.APPOINTMENTS_FILE, [])
+    messages = _load_json(tools.DATA_DIR / "messages.json", [])
+    today = date.today().isoformat()
+    upcoming = sorted(
+        (a for a in appointments if a.get("date", "") >= today),
+        key=lambda a: (a.get("date", ""), a.get("time", "")),
+    )
+    appt_rows = "\n".join(
+        f"<tr><td>{html.escape(a.get('date', '?'))} {html.escape(a.get('time', '?'))}</td>"
+        f"<td>{html.escape(a.get('customer_name', '?'))}</td>"
+        f"<td>{html.escape(a.get('service', '?'))}</td></tr>"
+        for a in upcoming[:30]
+    ) or '<tr><td colspan="3" class="empty">No upcoming appointments yet</td></tr>'
+    msg_items = "\n".join(
+        f"<li><strong>{html.escape(m.get('caller_name', '?'))}</strong> — "
+        f"{html.escape(str(m.get('message', '')))}"
+        f"<span class='when'>{html.escape(str(m.get('created_at', '')).replace('T', ' ')[:16])}</span></li>"
+        for m in reversed(messages[-15:])
+    ) or '<li class="empty">No messages yet</li>'
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RM Que Voice — {html.escape(str(b.get('name', '')))}</title>
+<style>{_DASHBOARD_CSS}</style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>📞 RM Que Voice</h1>
+      <p class="sub">{html.escape(str(b.get('name', '')))} · Sofía is on duty</p>
+    </header>
+    <section class="status">
+      <div><span class="dot ok"></span> Server running on port 8010</div>
+      <div>Brain: <code>{html.escape(freellm_base_url())}</code></div>
+      <div>Twilio webhook: <code>/twiml</code> · Live audio: <code>/media</code></div>
+    </section>
+    <section>
+      <h2>Upcoming appointments ({len(upcoming)})</h2>
+      <table>
+        <thead><tr><th>When</th><th>Customer</th><th>Service</th></tr></thead>
+        <tbody>{appt_rows}</tbody>
+      </table>
+    </section>
+    <section>
+      <h2>Messages for the owner ({len(messages)})</h2>
+      <ul>{msg_items}</ul>
+    </section>
+    <footer>Business profile lives in <code>business.json</code> — edit it and restart the
+    server to teach Sofía something new.</footer>
+  </main>
+</body>
+</html>"""
+    return HTMLResponse(page)
+
+
+@app.api_route("/twiml", methods=["GET", "POST"])
+async def twiml(request: Request):
+    """Tell Twilio to open the audio stream back to this server."""
+    proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+    host = request.headers.get("host", request.url.netloc)
+    ws_scheme = "wss" if proto == "https" else "ws"
+    media_url = f"{ws_scheme}://{host}/media"
+    logger.info(f"TwiML requested — streaming to {media_url}")
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Response><Connect><Stream url="%s"/></Connect></Response>' % media_url
+    )
+    return PlainTextResponse(xml, media_type="text/xml")
+
+
+@app.websocket("/media")
+async def media_endpoint(websocket: WebSocket):
+    await websocket.accept()
+
+    # Twilio says "connected" then "start" before any audio — read those first
+    # so the serializer knows which call it is talking about.
+    stream_sid, call_sid = "", ""
+    try:
+        while not stream_sid:
+            raw = await websocket.receive_text()
+            evt = json.loads(raw)
+            if evt.get("event") == "start":
+                start = evt.get("start", {})
+                stream_sid = start.get("streamSid", "")
+                call_sid = start.get("callSid", "")
+    except WebSocketDisconnect:
+        return
+
+    try:
+        await run_call(websocket, stream_sid, call_sid)
+    except Exception as e:
+        logger.exception(f"Call crashed: {e}")
+
+
+def main() -> None:
+    port = int(os.environ.get("SOFIA_PORT", "8010"))
+    print()
+    print("  RM Que Voice — Sofía is going on duty 📞")
+    print(f"  phone websocket : ws://127.0.0.1:{port}/media")
+    print(f"  twiml webhook   : http://127.0.0.1:{port}/twiml")
+    print(f"  brain           : {freellm_base_url()}")
+    print("  (keep this window open — Ctrl+C ends the shift)")
+    print()
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

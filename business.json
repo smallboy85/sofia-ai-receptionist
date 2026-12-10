@@ -1,0 +1,23 @@
+{
+  "name": "Bella Vista Salon",
+  "assistant_name": "Sofía",
+  "greeting_language": "Spanish",
+  "address": "124 Bella Vista Ave",
+  "phone": "(555) 012-3456",
+  "notes": "Walk-ins welcome on weekdays before 11am. Free parking behind the building.",
+  "hours": {
+    "monday": "9:00 - 18:00",
+    "tuesday": "9:00 - 18:00",
+    "wednesday": "9:00 - 18:00",
+    "thursday": "9:00 - 18:00",
+    "friday": "9:00 - 19:00",
+    "saturday": "10:00 - 16:00",
+    "sunday": "closed"
+  },
+  "services": [
+    { "name": "haircut", "price": 25, "duration_min": 45 },
+    { "name": "haircut and beard", "price": 35, "duration_min": 60 },
+    { "name": "coloring", "price": 70, "duration_min": 120 },
+    { "name": "manicure", "price": 20, "duration_min": 40 }
+  ]
+}

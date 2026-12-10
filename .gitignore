@@ -1,0 +1,13 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Secrets — never commit
+.env
+
+# Local runtime data: bookings, messages, call logs, test audio
+data/
+
+# OS noise
+.DS_Store
