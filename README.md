@@ -63,26 +63,69 @@ language Sofía greets in. No code, just edit and restart the server.
 > Trial accounts can only call numbers you verify in Twilio first — that's a
 > Twilio rule, not ours. The trial is free; calls to your own cell are included.
 
+## Hybrid resilience — she never loses a call ☁️
+
+**1 · Overflow lane (busy brain → cloud brain).** Sofía serves
+`SOFIA_MAX_LOCAL_CALLS` (default 2) live calls on your Mac's own brain — $0.
+Call #3+ spills to a cloud brain: put any OpenAI-compatible endpoint in
+`FREELLMAPI_CLOUD_BASE_URL` / `_API_KEY` / `_MODEL` (see `.env.example`).
+No cloud lane configured? The caller is never dropped — see #2.
+
+**2 · Capacity gate → voicemail.** When every local lane is busy and no
+cloud lane is armed, Twilio asks `/twiml` and Sofía politely answers in the
+business's language: *"We're helping other callers right now… leave your
+name, number and a short message."* The voicemail lands in the dashboard
+messages feed and fires the owner notification — the call becomes a
+message, never a drop.
+
+**3 · Cloud backup body (Mac asleep? Sofía isn't).** The same repo runs on
+a ~$5/mo VPS via the included Docker files:
+
+```bash
+# on the VPS
+git clone https://github.com/smallboy85/sofia-ai-receptionist && cd sofia-ai-receptionist
+cp .env.cloud.example .env    # point it at a cloud brain, add Twilio creds
+docker compose up -d --build
+```
+
+Then in the Twilio Console set **"Primary handler fails"** to
+`http://YOUR-VPS:8010/twiml`. Normal days: Twilio → your Mac ($0). Mac
+asleep, ngrok down, or the server crashed: Twilio automatically falls back
+to the VPS body — the caller never knows. Bookings made on the VPS land in
+its own volume and ping you the same way.
+
+**4 · Telegram body (chat + voice notes).** Create a bot with
+[@BotFather](https://t.me/BotFather), paste the token into
+`TELEGRAM_BOT_TOKEN`, restart. Sofía long-polls Telegram — no webhooks, no
+public port, $0. Customers can text her or send voice notes; she replies
+with text *and* a voice note, and can book appointments right in the chat
+using the same tools as the phone line.
+
 ## Project layout
 
 ```
 business.json      ← the business profile (edit this!)
 sofia/
-  config.py        ← .env loading + brain connection settings
+  config.py        ← .env loading + brain connection + overflow-lane knobs
   prompts.py       ← Sofía's system prompt, built from business.json
   tools.py         ← booking / availability / messages + owner alerts
   server.py        ← the phone server (Twilio websockets + pipecat pipeline)
+  telegram.py      ← the Telegram body (chat + voice notes, optional)
 test/
   simulated_call.py← fake-Twilio: tests the whole call flow for free
+Dockerfile         ← cloud backup body image (Flavor 1)
+docker-compose.yml ← one-command VPS deploy
+.env.cloud.example ← preset for the cloud body
 data/              ← appointments.json, messages.json (created at runtime)
 ```
 
 ## Requirements
 
-- macOS (uses `osascript` for owner notifications)
+- macOS (uses `osascript` for owner notifications) — or any Docker host for
+  the cloud backup body
 - Python 3.13 (`.venv` already set up)
 - The freellmapi brain running on `127.0.0.1:31415`
-- `ffmpeg` on PATH (test script uses it)
+- `ffmpeg` on PATH (test script + Telegram voice notes use it)
 - Intel-Mac note: `onnxruntime` is pinned to 1.23.2 (last x86_64 build);
   `requirements.txt` reflects exactly what works here.
 
@@ -92,6 +135,7 @@ data/              ← appointments.json, messages.json (created at runtime)
 |---|---|---|
 | AI (STT + LLM + TTS) | $0 (your brain) | $0–25/mo API |
 | Twilio number | free trial | ~$1.15/mo + ~$0.014/min |
+| Cloud backup body (optional) | — | ~$5/mo VPS, idle until needed |
 | **What you charge** | — | **$100–150/mo per business** |
 
 ---

@@ -131,3 +131,60 @@ async def leave_message_for_owner(caller_name: str, message: str) -> dict:
     messages_file.write_text(json.dumps(messages, indent=2, ensure_ascii=False))
     _notify_owner("Sofía — message taken", f"{entry['caller']}: {entry['message']}")
     return {"ok": True, "message": "saved; tell the caller the owner will call back"}
+
+
+# ---------------------------------------------------------------------------
+# shared tool specs + handlers: the phone pipeline (server.py) wraps these in
+# pipecat FunctionSchemas; the Telegram body sends them as OpenAI tool JSON.
+# One source of truth, no drift between channels.
+# ---------------------------------------------------------------------------
+
+TOOL_SPECS = [
+    {
+        "name": "check_availability",
+        "description": "Look up which times are already booked on a date, before offering a slot.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "date": {"type": "string",
+                         "description": "The date to check, formatted YYYY-MM-DD."},
+            },
+            "required": ["date"],
+        },
+    },
+    {
+        "name": "book_appointment",
+        "description": "Book an appointment after the customer confirms day and time.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "customer_name": {"type": "string", "description": "The customer's name."},
+                "service": {"type": "string",
+                            "description": "Service name exactly as listed in the knowledge section."},
+                "date": {"type": "string", "description": "Date, formatted YYYY-MM-DD."},
+                "time": {"type": "string",
+                         "description": "Start time in 24-hour format, e.g. 15:00."},
+            },
+            "required": ["customer_name", "service", "date", "time"],
+        },
+    },
+    {
+        "name": "leave_message_for_owner",
+        "description": "Take a message for the owner (questions you cannot answer, callbacks).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "caller_name": {"type": "string", "description": "Who is leaving the message."},
+                "message": {"type": "string",
+                            "description": "What they want the owner to know."},
+            },
+            "required": ["caller_name", "message"],
+        },
+    },
+]
+
+TOOL_HANDLERS = {
+    "check_availability": check_availability,
+    "book_appointment": book_appointment,
+    "leave_message_for_owner": leave_message_for_owner,
+}

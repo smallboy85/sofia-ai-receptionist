@@ -71,6 +71,7 @@ from sofia.config import (
     model_name,
 )
 from sofia.prompts import system_prompt
+from sofia.telegram import bot_token, start_telegram_body, voice_replies_enabled
 
 PHONE_RATE = 8000      # Twilio's rate, end to end
 STT_RATE = 16000       # what we hand the transcription API
@@ -290,8 +291,12 @@ async def run_call(websocket: WebSocket, stream_sid: str, call_sid: str) -> None
             base_url=base,
             settings=OpenAILLMService.Settings(model=lane_model),
         )
-        stt = FreellmSTTService(api_key=key, base_url=base, model=lane_model)
-        tts = FreellmTTSService(api_key=key, base_url=base, model=lane_model)
+        # Audio endpoints only take bare model ids — the local lane strips the
+        # chat-routing suffix (audio_model_name()); the cloud lane's model is
+        # already a bare audio id chosen by the operator.
+        audio_model = lane_model if lane == "cloud" else None
+        stt = FreellmSTTService(api_key=key, base_url=base, model=audio_model)
+        tts = FreellmTTSService(api_key=key, base_url=base, model=audio_model)
 
         context = LLMContext(
             messages=[{"role": "system", "content": system_prompt()}],
@@ -354,7 +359,18 @@ async def run_call(websocket: WebSocket, stream_sid: str, call_sid: str) -> None
 # the HTTP app
 # ---------------------------------------------------------------------------
 
-app = FastAPI(title="Sofía — AI receptionist (by RM Que)", docs_url=None, redoc_url=None)
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Start/stop the optional Telegram body alongside the phone line."""
+    app.state.telegram_task = start_telegram_body()
+    yield
+    task = app.state.telegram_task
+    if task:
+        task.cancel()
+
+
+app = FastAPI(title="Sofía — AI receptionist (by RM Que)",
+              docs_url=None, redoc_url=None, lifespan=lifespan)
 
 
 @app.get("/")
@@ -437,6 +453,7 @@ async def dashboard():
       <div><span class="dot ok"></span> Server running on port 8010</div>
       <div>Brain: <code>{html.escape(freellm_base_url())}</code></div>
       <div>Call lanes: {_active_local}/{local_capacity()} local · {'cloud lane armed' if cloud_lane_enabled() else 'overflow → voicemail'}</div>
+      <div>Telegram body: {'on duty · voice replies ' + ('on' if voice_replies_enabled() else 'off') if bot_token() else 'off (no token)'}</div>
       <div>Twilio webhook: <code>/twiml</code> · Live audio: <code>/media</code></div>
     </section>
     <section>
@@ -562,14 +579,20 @@ async def media_endpoint(websocket: WebSocket):
 
 def main() -> None:
     port = int(os.environ.get("SOFIA_PORT", "8010"))
+    host = os.environ.get("SOFIA_HOST", "127.0.0.1").strip() or "127.0.0.1"
     print()
-    print("  RM Que Voice — Sofía is going on duty 📞")
+    print("  Sofía — by RM Que · going on duty 📞")
+    print(f"  listening on    : http://{host}:{port}")
     print(f"  phone websocket : ws://127.0.0.1:{port}/media")
     print(f"  twiml webhook   : http://127.0.0.1:{port}/twiml")
     print(f"  brain           : {freellm_base_url()}")
+    if os.environ.get("TELEGRAM_BOT_TOKEN", "").strip():
+        print("  telegram body   : on duty (long-poll)")
+    else:
+        print("  telegram body   : off (no TELEGRAM_BOT_TOKEN)")
     print("  (keep this window open — Ctrl+C ends the shift)")
     print()
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
+    uvicorn.run(app, host=host, port=port, log_level="warning")
 
 
 if __name__ == "__main__":

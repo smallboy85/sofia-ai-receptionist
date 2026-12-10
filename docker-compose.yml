@@ -1,0 +1,23 @@
+# Sofía's cloud backup body on a $5 VPS (Flavor 1 — failover, not replacement).
+#
+#   1. Get any small VPS with Docker (Hetzner CX22, DigitalOcean, Oracle free tier).
+#   2. Clone this repo there, then:  cp .env.cloud.example .env  and fill it in.
+#   3. docker compose up -d --build
+#   4. In Twilio: set this server as the FALLBACK voice webhook
+#      (Primary handler fails -> http://YOUR-VPS:8010/twiml).
+#
+# The Mac stays the primary body ($0/mo). The VPS only wakes when the Mac
+# can't answer — bookings land in its own volume and the owner gets notified.
+services:
+  sofia:
+    build: .
+    container_name: sofia
+    env_file: .env
+    ports:
+      - "8010:8010"
+    volumes:
+      - sofia-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  sofia-data:
